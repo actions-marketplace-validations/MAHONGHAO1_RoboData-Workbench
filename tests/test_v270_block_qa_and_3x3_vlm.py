@@ -153,6 +153,36 @@ def test_montage_grid_shapes_and_motion_inflection_sampler():
     assert target_to_flag not in res_qa["indices"]
     assert idxs[0] in res_qa["indices"] and idxs[-1] in res_qa["indices"]
 
+    # Curve-preserving QA swap-only regression: a flagged mid-motion span in visual embeddings
+    # must NOT distort raw motion valleys (unlike legacy chord interpolation), yet still swaps out bad tiles
+    angles = np.cumsum(np.where((np.arange(n) >= 54) & (np.arange(n) <= 64), 0.005,
+                                np.where((np.arange(n) >= 130) & (np.arange(n) <= 138), 0.005, 0.08)))
+    vis_emb = np.stack([np.cos(angles), np.sin(angles), np.zeros(n), np.zeros(n)], axis=1).astype(np.float32)
+    flagged_mid = set(range(82, 108))
+    clean_mid = [i for i in range(n) if i not in flagged_mid]
+    res_vis_raw = vlm_engine.select_motion_inflection_indices(n, k=9, fps=30.0, visual_embeds=vis_emb)
+    res_vis_qa = vlm_engine.select_motion_inflection_indices(
+        n, k=9, fps=30.0, visual_embeds=vis_emb, clean_indices=clean_mid, sharpness=np.ones(n) * 80.0
+    )
+    assert res_vis_qa["heuristic_cuts"] == res_vis_raw["heuristic_cuts"]
+    assert all(i not in flagged_mid for i in res_vis_qa["indices"])
+
+    # Decoupled 1x3 mode (k=3 -> [0, t_grasp, n-1]) with clean terminal substitution & 960x240 auto-grid
+    clean_no_tail = list(range(0, n - 8))
+    res_3f = vlm_engine.select_motion_inflection_indices(
+        n, k=3, fps=30.0, state=state, clean_indices=clean_no_tail, sharpness=np.ones(n) * 90.0
+    )
+    assert len(res_3f["indices"]) == 3
+    assert res_3f["indices"][0] == 0
+    assert 48 <= res_3f["indices"][1] <= 72
+    assert res_3f["indices"][2] < n - 8
+    m3 = vlm_engine.build_episode_montage_jpeg(
+        [_make_jpeg((10, 20, 30)), _make_jpeg((80, 150, 60)), _make_jpeg((200, 100, 50))],
+        res_3f["indices"],
+    )
+    with Image.open(io.BytesIO(m3)) as im:
+        assert im.size == (960, 240)
+
     # Lightweight pure-NumPy visual embeddings return finite L2-normalized vectors
     emb = vlm_engine.compute_lightweight_visual_embeddings([_make_jpeg((40, 90, 140)), _make_jpeg((180, 60, 30))])
     assert emb.shape == (2, 768)
@@ -213,3 +243,88 @@ def test_router_vlm_samples_9_keyframes_for_online_3x3(tmp_path: Path, monkeypat
     assert r_seg.json()["mode"] == "vlm"
     assert len(r_seg.json()["sampled_frames"]) == 9
     assert any("3x3 chronological keyframes" in p for p in seen_prompts)
+
+
+def test_short_clips_duplicate_clean_indices_and_1x3_triage(monkeypatch: pytest.MonkeyPatch):
+    from robodata.studio.router_vlm import _replace_flagged_slots_qa
+
+    # Short-clip edge cases (n=1..9 with k=3, 4, 9) must never crash
+    for k in (3, 4, 9):
+        for n in range(1, 10):
+            st = np.linspace(0.0, 1.0, n)[:, None].repeat(3, axis=1)
+            res = vlm_engine.select_motion_inflection_indices(n, k=k, fps=30.0, state=st)
+            assert len(res["indices"]) == min(k, n)
+            assert res["indices"] == sorted(set(res["indices"]))
+            assert all(0 <= i < n for i in res["indices"])
+
+    # Short clip with QA substitution (n=5, k=3, tail frame flagged)
+    res_short_qa = vlm_engine.select_motion_inflection_indices(
+        5, k=3, fps=30.0, clean_indices=[0, 1, 2, 3], sharpness=np.ones(5) * 50.0
+    )
+    assert len(res_short_qa["indices"]) == 3
+    assert 4 not in res_short_qa["indices"]
+
+    # Duplicate clean_indices with len >= n must still trigger QA swap after deduplication
+    n = 60
+    st = np.linspace(0.0, 1.0, n)[:, None].repeat(4, axis=1)
+    dup_clean = [i for i in range(n - 3)] * 2  # len=114 >= n, but tail 57..59 are flagged
+    res_dup = vlm_engine.select_motion_inflection_indices(
+        n, k=3, fps=30.0, state=st, clean_indices=dup_clean, sharpness=np.ones(n) * 80.0
+    )
+    assert len(res_dup["indices"]) == 3
+    assert all(i < n - 3 for i in res_dup["indices"])
+
+    # Online _replace_flagged_slots_qa now covers 3-frame (1x3) batches too
+    def _gray_jpeg(arr: np.ndarray) -> bytes:
+        buf = io.BytesIO()
+        Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert("RGB").save(buf, format="JPEG")
+        return buf.getvalue()
+
+    clean_arr = _make_checker_frame(77)
+    over_arr = np.full((180, 320), 252.0, dtype=np.float32)
+    clean_jpg, over_jpg = _gray_jpeg(clean_arr), _gray_jpeg(over_arr)
+    out_frames, out_idx = _replace_flagged_slots_qa(
+        lambda _s, _e, _c, _fi: clean_jpg,
+        "sid", 0, "cam", [clean_jpg, clean_jpg, over_jpg], [0, 30, 59], 0, 59,
+    )
+    assert len(out_frames) == 3
+    assert 59 not in out_idx
+
+    # End-to-end 1x3 vlm_triage_episode prompt and montage size
+    monkeypatch.setenv("ROBODATA_WEB_HOST", "127.0.0.1")
+    captured: list[str] = []
+
+    def _fake_post_1x3(url: str, *, headers=None, json=None, timeout=None, allow_redirects=True, stream=False):
+        captured.append(json["messages"][-1]["content"][0]["text"])
+        body = __import__("json").dumps({
+            "choices": [{"message": {"content": '{"verdict": "success", "confidence": 0.9, "reason_zh": "ok", "reason_en": "ok"}'}}]
+        }).encode("utf-8")
+
+        class _R:
+            status_code = 200
+            headers = {"Content-Length": str(len(body))}
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def raise_for_status(self): return None
+            def iter_content(self, chunk_size=16384): yield body
+        return _R()
+
+    monkeypatch.setattr(vlm_engine.requests, "post", _fake_post_1x3)
+    res_tri = vlm_engine.vlm_triage_episode(
+        ep_summary={"score": 95, "grade": "good", "issues": []},
+        task="pick cup",
+        frame_jpegs=[clean_jpg, clean_jpg, clean_jpg],
+        frame_indices=[0, 25, 59],
+        cfg={"vlm_enabled": True, "vlm_base_url": "http://127.0.0.1:11434/v1", "vlm_model": "mock-vl", "vlm_api_key": "sk-test"},
+    )
+    assert res_tri["mode"] == "vlm"
+    assert any("1x3 chronological keyframes" in txt for txt in captured)
+
+    # Bimanual L->R spatial/arm handoff DP regression
+    from robodata.studio.keyframe_sampler import find_bimanual_handoff_dp
+
+    e_l = np.concatenate([np.ones(70), np.zeros(50)])
+    e_r = np.concatenate([np.zeros(70), np.ones(50)])
+    ho = find_bimanual_handoff_dp(e_l, e_r, fps=30.0)
+    assert abs(ho - 70) <= 3
+    assert find_bimanual_handoff_dp(np.array([1.0, 0.0]), np.array([0.0, 1.0])) == 1
